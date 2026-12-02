@@ -1,0 +1,9 @@
+{
+  "name": "agy-telemetry",
+  "version": "1.3.6",
+  "description": "Real-time output token speed, cache hit rate, and context window telemetry injected into Antigravity titlebar via CDP.",
+  "main": "index.js",
+  "author": "HaoAn",
+  "homepage": "https://github.com/antigravity-dock-plugins-community/agy-telemetry",
+  "private": true
+}

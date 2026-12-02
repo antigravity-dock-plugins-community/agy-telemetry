@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "agy-telemetry",
+  "name": "Antigravity Telemetry (会话与上下文监控)",
+  "version": "1.3.6",
+  "author": "HaoAn",
+  "description": "在对话右上角极简显示输出速度、缓存命中率与上下文占比，悬停展示完整统计与响应模型。",
+  "homepage": "https://github.com/antigravity-dock-plugins-community/agy-telemetry",
+  "type": "node-cdp",
+  "command": "node",
+  "launchArgs": [
+    "plugins\\agy-telemetry\\index.js",
+    "--daemon"
+  ],
+  "attachArgs": [
+    "plugins\\agy-telemetry\\index.js",
+    "--daemon"
+  ],
+  "stopArgs": [
+    "plugins\\agy-telemetry\\index.js",
+    "--stop"
+  ],
+  "healthUrl": "http://127.0.0.1:12398/health",
+  "processMatch": "agy-telemetry\\index.js",
+  "enabled": true,
+  "autoAttach": true
+}
