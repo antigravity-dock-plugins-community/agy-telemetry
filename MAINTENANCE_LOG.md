@@ -4,6 +4,32 @@ All notable maintenance updates, optimizations, and version bumps for `agy-telem
 
 ---
 
+## [v1.4.0] - 2026-12-03 23:16
+
+### Summary
+- **新增「快速双击上下文按钮触发 `/compact` 压缩当前对话上下文」功能**：
+  - **实现**：
+    1. 在 [lib/telemetry-core.js](lib/telemetry-core.js) 新增 `buildCompactItems` 与 `canTriggerCompact`，按 Antigravity 原生 `slashCommand`（`name: "compact"`, `type: 1`, `icon: "collapse_all"`）格式构造请求载荷，并在上下文浮窗底部补充简短提示。
+    2. 在 [index.js](index.js) 为顶栏上下文占比按钮（`[data-kind="context"]`）绑定 `dblclick` 交互（跳过二次点击的浮窗开关抖动并自动收起浮窗），通过当前分屏容器内编辑器 React Fiber 定位 `sendQueuedMessage`（及 `slashCommandItems` 中原生 `compact` 定义，并保留 `sendUserCascadeMessage` + Redux `modelSelection` 兜底），在不清空或干扰用户当前输入框草稿、附件与批注的前提下直接触发原生 `/compact`。
+    3. 增加并发锁与 3 秒防抖冷却、运行中保护（`status` 为 `RUNNING`/`CANCELING`/`BUSY` 时拒绝打断并提示等待）与空对话校验，并新增轻量状态提示浮条（`#agy-telemetry-toast`）与按钮脉冲反馈。
+- **版本升级 (`1.3.6 -> 1.4.0`)**：同步更新 `package.json`、`agy-plugin.json`、`test/agy-telemetry.test.js` 与分发包 `dist/agy-telemetry-v1.4.0.zip`。
+
+### Files Changed
+- `agy-telemetry/lib/telemetry-core.js` — 新增 `buildCompactItems`、`canTriggerCompact` 及上下文浮窗双击压缩提示。
+- `agy-telemetry/index.js` — 新增 `findComposerPropsInRoot` / `findComposerProps`、`triggerCompact`、`showCompactToast`、双击监听与资源清理。
+- `agy-telemetry/package.json`, `agy-telemetry/agy-plugin.json` — 版本由 `1.3.6` 升至 `1.4.0`，更新插件描述。
+- `agy-telemetry/test/agy-telemetry.test.js` — 同步 `1.4.0` 版本断言，新增 `buildCompactItems`、`canTriggerCompact`、提示文案及 VM 双击 `/compact` 与防重入/忙态保护测试（共 20 项）。
+- `agy-telemetry/dist/agy-telemetry-v1.4.0.zip` — 由 `scripts/package.py` 构建并校验通过的新版本分发包（自动清理旧 `v1.3.6` 包）。
+- `agy-telemetry/MAINTENANCE_LOG.md` — 新增 `v1.4.0` 维护条目。
+
+### Verification
+- `node --check index.js; node --check lib/cdp.js; node --check lib/service.js; node --check lib/telemetry-core.js; node --check lib/transcript.js; node --check test/agy-telemetry.test.js` -> 全部通过（exit 0）。
+- `node --test test/agy-telemetry.test.js` -> `20 passed; 0 failed`。
+- `python scripts/package.py` -> `[OK] agy-telemetry-v1.4.0.zip | v1.4.0 | files=7 | size=36814 | sha256=d5b79fb0dedd14caef83238da6af58de9966d760b893dbf3069dc693002ecd38`。
+- 实机 CDP DOM 只读核验（`127.0.0.1:8857`）-> 成功在当前对话面板定位编辑器 Fiber（`matchedCascade: true, hasCompactCmd: true, sendDisabledReason: null`）。
+
+---
+
 ## [v1.3.6] - 2026-11-21 23:27
 
 ### Summary

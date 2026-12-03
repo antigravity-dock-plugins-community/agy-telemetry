@@ -87,6 +87,7 @@ function buildInjectionScript(token) {
 
   const STYLE_ID = 'agy-telemetry-style';
   const POPOVER_ID = 'agy-telemetry-popover';
+  const TOAST_ID = 'agy-telemetry-toast';
   const BAR_ATTR = 'data-agy-telemetry-bar';
 
   const abort = new AbortController();
@@ -101,6 +102,7 @@ function buildInjectionScript(token) {
 
   let activeState = null; // { kind: 'speed'|'cache'|'context', anchorEl, cascadeId, pinned: boolean }
   let closeTimer = null;
+  let toastTimer = null;
   let hoveredExpandKey = null; // 'chat' | 'custom' | 'models' | null
   let suppressedHoverKey = null;
   const pinnedExpandKeys = new Set();
@@ -115,8 +117,12 @@ function buildInjectionScript(token) {
   const backfilledUpTo = new Map();
   const backfillInFlight = new Set();
   const backfillCooldownUntil = new Map();
+  const compactingCascades = new Set();
+  const compactCooldownUntil = new Map();
   let cachedClientModelConfigs = [];
   let cachedGetCascadeTrajectory = null;
+  let cachedSendUserCascadeMessage = null;
+  let cachedReduxStore = null;
   let lastPersistedModelSnapshot = '';
 
   function loadModelHistory() {
@@ -482,6 +488,70 @@ function buildInjectionScript(token) {
         border-radius: 2.5px;
         flex-shrink: 0;
       }
+      .agy-pop-hint {
+        margin-top: 9px;
+        padding-top: 7px;
+        border-top: 1px dashed var(--border, rgba(10, 10, 12, 0.09));
+        font-size: 11px;
+        color: var(--muted-foreground, #71717a);
+        text-align: center;
+      }
+      body.theme-dark .agy-pop-hint {
+        border-top-color: rgba(255, 255, 255, 0.09);
+      }
+      @keyframes agyTelPulse {
+        0%, 100% { opacity: 0.45; transform: scale(0.94); }
+        50% { opacity: 1; transform: scale(1.06); }
+      }
+      .agy-tel-pill[data-compacting="true"] .agy-tel-icon {
+        animation: agyTelPulse 1s ease-in-out infinite;
+      }
+      #\${TOAST_ID} {
+        position: fixed;
+        z-index: 100000;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: var(--popover, var(--card, var(--background, #ffffff)));
+        color: var(--foreground, #0a0a0c);
+        border: 1px solid var(--border, rgba(10, 10, 12, 0.12));
+        box-shadow: 0 10px 26px -6px rgba(0, 0, 0, 0.16), 0 2px 6px -2px rgba(0, 0, 0, 0.08);
+        font-family: var(--font-sans, "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+        font-size: 11.5px;
+        font-weight: 500;
+        line-height: 1.3;
+        pointer-events: none;
+        white-space: nowrap;
+        opacity: 0;
+        transform: translateY(-3px);
+        transition: opacity 120ms ease, transform 120ms ease;
+      }
+      #\${TOAST_ID}[data-open="true"] {
+        opacity: 1;
+        transform: translateY(0);
+      }
+      #\${TOAST_ID}[data-tone="ok"] .agy-toast-dot {
+        background: #10b981;
+      }
+      #\${TOAST_ID}[data-tone="warn"] .agy-toast-dot {
+        background: #f59e0b;
+      }
+      #\${TOAST_ID}[data-tone="err"] .agy-toast-dot {
+        background: #ef4444;
+      }
+      .agy-toast-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--muted-foreground, #71717a);
+        flex-shrink: 0;
+      }
+      body.theme-dark #\${TOAST_ID} {
+        border-color: rgba(255, 255, 255, 0.12);
+        box-shadow: 0 12px 30px -4px rgba(0, 0, 0, 0.55);
+      }
     \`;
     document.head.appendChild(styleEl);
     return styleEl;
@@ -497,6 +567,8 @@ function buildInjectionScript(token) {
     ingestTrajectoryStepsUsage,
     computeMetricsCore,
     renderPopoverHtmlCore,
+    buildCompactItems,
+    canTriggerCompact,
   } = (() => {
     const module = { exports: {} };
     const exports = module.exports;
@@ -555,12 +627,12 @@ ${TELEMETRY_CORE_SOURCE}
   }
 
   function ensureAgentServiceFromRoot(startEl) {
-    if (cachedGetCascadeTrajectory && cachedClientModelConfigs.length > 0) return;
+    if (cachedGetCascadeTrajectory && cachedSendUserCascadeMessage && cachedReduxStore && cachedClientModelConfigs.length > 0) return;
     const root = findHostRootFiber(startEl);
     if (!root) return;
     const queue = [root];
     let visited = 0;
-    while (queue.length > 0 && visited < 450) {
+    while (queue.length > 0 && visited < 600) {
       const f = queue.shift();
       if (!f) continue;
       visited++;
@@ -570,8 +642,14 @@ ${TELEMETRY_CORE_SOURCE}
         if (!cachedGetCascadeTrajectory && typeof val.getCascadeTrajectory === 'function') {
           cachedGetCascadeTrajectory = val.getCascadeTrajectory;
         }
+        if (!cachedSendUserCascadeMessage && typeof val.sendUserCascadeMessage === 'function') {
+          cachedSendUserCascadeMessage = val.sendUserCascadeMessage;
+        }
+        if (!cachedReduxStore && val.store && typeof val.store.getState === 'function') {
+          cachedReduxStore = val.store;
+        }
       }
-      if (cachedGetCascadeTrajectory && cachedClientModelConfigs.length > 0) break;
+      if (cachedGetCascadeTrajectory && cachedSendUserCascadeMessage && cachedReduxStore && cachedClientModelConfigs.length > 0) break;
       let ch = f.child;
       while (ch) {
         queue.push(ch);
@@ -636,6 +714,12 @@ ${TELEMETRY_CORE_SOURCE}
       if (!cachedGetCascadeTrajectory && typeof val?.getCascadeTrajectory === 'function') {
         cachedGetCascadeTrajectory = val.getCascadeTrajectory;
       }
+      if (!cachedSendUserCascadeMessage && typeof val?.sendUserCascadeMessage === 'function') {
+        cachedSendUserCascadeMessage = val.sendUserCascadeMessage;
+      }
+      if (!cachedReduxStore && val?.store && typeof val.store.getState === 'function') {
+        cachedReduxStore = val.store;
+      }
       if (!foundProvider) {
         const asp = val?.cascadeContext?.state?.agentStateProvider;
         if (asp && typeof asp.getState === 'function') {
@@ -650,10 +734,171 @@ ${TELEMETRY_CORE_SOURCE}
           }
         }
       }
-      if (foundProvider && cachedClientModelConfigs.length > 0 && cachedGetCascadeTrajectory) break;
+      if (foundProvider && cachedClientModelConfigs.length > 0 && cachedGetCascadeTrajectory && cachedSendUserCascadeMessage && cachedReduxStore) break;
       curr = curr.return;
     }
     return foundProvider || peekProvider;
+  }
+
+  function findComposerPropsInRoot(root, cascadeId) {
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    const selectors = [
+      '[contenteditable="true"][data-lexical-editor="true"]',
+      '[role="textbox"][contenteditable="true"]',
+      'textarea',
+    ];
+    for (const sel of selectors) {
+      const nodes = root.querySelectorAll(sel);
+      for (const el of nodes) {
+        const fk = getFiberKey(el);
+        if (!fk) continue;
+        let curr = el[fk];
+        for (let i = 0; i < 45 && curr; i++) {
+          const p = curr.memoizedProps;
+          if (p && typeof p === 'object' && typeof p.sendQueuedMessage === 'function') {
+            if (!cascadeId || !p.cascadeId || p.cascadeId === cascadeId) {
+              return p;
+            }
+          }
+          curr = curr.return;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findComposerProps(anchorEl, cascadeId) {
+    const paneRoot = findPaneRoot(anchorEl);
+    let props = findComposerPropsInRoot(paneRoot, cascadeId);
+    if (!props && paneRoot !== document) {
+      props = findComposerPropsInRoot(document, cascadeId);
+    }
+    return props;
+  }
+
+  function showCompactToast(anchorEl, text, tone = 'ok', durationMs = 2200) {
+    try {
+      let toast = document.getElementById(TOAST_ID);
+      if (!toast) {
+        toast = document.createElement('div');
+        toast.id = TOAST_ID;
+        document.body?.appendChild?.(toast);
+      }
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      toast.setAttribute('data-tone', tone);
+      toast.innerHTML = \`<span class="agy-toast-dot"></span><span>\${escapeHtml(text)}</span>\`;
+      toast.style.display = 'inline-flex';
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
+        const rect = anchorEl.getBoundingClientRect();
+        const toastRect = typeof toast.getBoundingClientRect === 'function' ? toast.getBoundingClientRect() : { width: 180, height: 28 };
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        let left = rect.right - toastRect.width;
+        if (left < 8) left = 8;
+        if (left + toastRect.width > vw - 8) left = Math.max(8, vw - toastRect.width - 8);
+        let top = rect.bottom + 6;
+        if (top + toastRect.height > vh - 8) top = Math.max(8, rect.top - toastRect.height - 6);
+        toast.style.left = \`\${Math.round(left)}px\`;
+        toast.style.top = \`\${Math.round(top)}px\`;
+      }
+      toast.setAttribute('data-open', 'true');
+      toastTimer = later(() => {
+        toastTimer = null;
+        toast.removeAttribute('data-open');
+        toast.style.display = 'none';
+      }, durationMs);
+    } catch {}
+  }
+
+  async function triggerCompact(ctxBtn, cascadeId) {
+    if (!cascadeId || cascadeId === '_new') {
+      showCompactToast(ctxBtn, '请先开始对话后再压缩上下文', 'warn');
+      return false;
+    }
+    const now = Date.now();
+    if (compactingCascades.has(cascadeId) || now < (compactCooldownUntil.get(cascadeId) || 0)) {
+      return false;
+    }
+
+    const sub = subscriptions.get(cascadeId);
+    const provider = sub?.provider || getAgentStateProvider(ctxBtn.closest?.(\`[\${BAR_ATTR}]\`) || ctxBtn, cascadeId);
+    const state = provider?.getState?.() || { conversationId: cascadeId };
+    const composerProps = findComposerProps(ctxBtn, cascadeId);
+
+    const check = canTriggerCompact(state, composerProps);
+    if (!check.ok) {
+      showCompactToast(ctxBtn, check.reason, 'warn', 2400);
+      return false;
+    }
+
+    const items = buildCompactItems(composerProps?.slashCommandItems);
+
+    if (!composerProps?.sendQueuedMessage) {
+      ensureAgentServiceFromRoot(ctxBtn);
+    }
+
+    const fallbackPlanModel = (() => {
+      if (composerProps?.currentModelConfig?.value !== undefined) {
+        return composerProps.currentModelConfig.value;
+      }
+      try {
+        const ms = cachedReduxStore?.getState?.()?.modelSelection;
+        return ms?.byConversation?.[cascadeId]?.model ?? ms?.default?.model;
+      } catch {
+        return undefined;
+      }
+    })();
+
+    if (typeof composerProps?.sendQueuedMessage !== 'function' && (typeof cachedSendUserCascadeMessage !== 'function' || fallbackPlanModel === undefined)) {
+      showCompactToast(ctxBtn, '未找到当前对话发送接口，请尝试手动输入 /compact', 'err', 2800);
+      return false;
+    }
+
+    compactingCascades.add(cascadeId);
+    compactCooldownUntil.set(cascadeId, now + 3000);
+    ctxBtn.setAttribute('data-compacting', 'true');
+    showCompactToast(ctxBtn, '正在发送 /compact 压缩上下文…', 'ok', 2000);
+
+    try {
+      let res;
+      if (typeof composerProps?.sendQueuedMessage === 'function') {
+        res = await composerProps.sendQueuedMessage({ items, media: [], tags: [] });
+      } else {
+        res = await cachedSendUserCascadeMessage({
+          cascadeId,
+          items,
+          cascadeConfig: {
+            plannerConfig: {
+              planModel: fallbackPlanModel,
+            },
+          },
+        });
+      }
+      if (abort.signal.aborted) return false;
+      if (res?.status === 'cancelled') {
+        showCompactToast(ctxBtn, '已取消压缩上下文', 'warn', 2000);
+        return false;
+      }
+      if (res?.status === 'failed') {
+        const msg = res?.error?.message ? String(res.error.message) : '发送失败';
+        showCompactToast(ctxBtn, \`压缩触发失败：\${msg}\`, 'err', 2800);
+        return false;
+      }
+      showCompactToast(ctxBtn, '已触发 /compact，正在压缩当前对话上下文', 'ok', 2400);
+      return true;
+    } catch (err) {
+      const msg = err?.message ? String(err.message) : '未知错误';
+      showCompactToast(ctxBtn, \`压缩触发失败：\${msg}\`, 'err', 2800);
+      return false;
+    } finally {
+      compactingCascades.delete(cascadeId);
+      if (ctxBtn?.isConnected) {
+        ctxBtn.removeAttribute('data-compacting');
+      }
+    }
   }
 
   window.__agy_telemetry_apply_transcript = (tok, payload) => {
@@ -1051,6 +1296,7 @@ ${TELEMETRY_CORE_SOURCE}
         });
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (kind === 'context' && e.detail >= 2) return;
           const m = btn.__agyMetrics;
           if (!m) return;
           if (activeState && activeState.anchorEl === btn && activeState.pinned) {
@@ -1059,6 +1305,15 @@ ${TELEMETRY_CORE_SOURCE}
             showPopover(kind, btn, btn.__agyCascadeId, m, true);
           }
         });
+        if (kind === 'context') {
+          btn.title = '单击固定详情 · 双击压缩上下文 (/compact)';
+          btn.addEventListener('dblclick', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            hidePopover();
+            triggerCompact(btn, btn.__agyCascadeId);
+          });
+        }
         return btn;
       };
 
@@ -1205,6 +1460,7 @@ ${TELEMETRY_CORE_SOURCE}
     abort.abort();
     if (domObserver) domObserver.disconnect();
     if (pollTimer) clearInterval(pollTimer);
+    if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
     for (const tid of pendingTimers) clearTimeout(tid);
     pendingTimers.clear();
     for (const sub of subscriptions.values()) {
@@ -1222,8 +1478,12 @@ ${TELEMETRY_CORE_SOURCE}
     backfilledUpTo.clear();
     backfillInFlight.clear();
     backfillCooldownUntil.clear();
+    compactingCascades.clear();
+    compactCooldownUntil.clear();
     cachedClientModelConfigs = [];
     cachedGetCascadeTrajectory = null;
+    cachedSendUserCascadeMessage = null;
+    cachedReduxStore = null;
     lastPersistedModelSnapshot = '';
     hoveredExpandKey = null;
     suppressedHoverKey = null;
@@ -1232,6 +1492,8 @@ ${TELEMETRY_CORE_SOURCE}
     document.querySelectorAll(\`[\${BAR_ATTR}]\`).forEach((el) => el.remove());
     const pop = document.getElementById(POPOVER_ID);
     if (pop) pop.remove();
+    const toast = document.getElementById(TOAST_ID);
+    if (toast) toast.remove();
     const st = document.getElementById(STYLE_ID);
     if (st) st.remove();
     try { delete window.__agy_telemetry_apply_transcript; } catch { window.__agy_telemetry_apply_transcript = undefined; }

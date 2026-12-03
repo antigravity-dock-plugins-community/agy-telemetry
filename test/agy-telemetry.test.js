@@ -20,6 +20,8 @@ const {
   resolveCostSummaryTokens,
   computeMetricsCore,
   renderPopoverHtmlCore,
+  buildCompactItems,
+  canTriggerCompact,
 } = require('../lib/telemetry-core');
 const { buildInjectionScript } = require('../index');
 
@@ -111,7 +113,7 @@ test('manifest, package.json, injection script, and processMatch satisfy AGY con
 
   assert.equal(agyManifest.schemaVersion, 1);
   assert.equal(agyManifest.id, 'agy-telemetry');
-  assert.equal(pkg.version, '1.3.6');
+  assert.equal(pkg.version, '1.4.0');
   assert.equal(agyManifest.version, pkg.version);
   assert.equal(pkg.author, 'HaoAn');
   assert.equal(agyManifest.author, 'HaoAn');
@@ -314,7 +316,7 @@ test('daemon lifecycle: start, health (<1.2s), idempotent re-attach, status, and
     assert.equal(health.statusCode, 200);
     assert.ok(health.elapsedMs < 1200);
     assert.equal(health.body.service, 'agy-telemetry');
-    assert.equal(health.body.version, '1.3.6');
+    assert.equal(health.body.version, '1.4.0');
 
     const dup = await runNodeCli(['--daemon'], env);
     assert.equal(dup.code, 0);
@@ -322,7 +324,7 @@ test('daemon lifecycle: start, health (<1.2s), idempotent re-attach, status, and
 
     const statusRes = await runNodeCli(['--status'], env);
     assert.equal(statusRes.code, 0);
-    assert.equal(JSON.parse(statusRes.stdout).version, '1.3.6');
+    assert.equal(JSON.parse(statusRes.stdout).version, '1.4.0');
 
     const stopRes = await runNodeCli(['--stop'], env);
     assert.equal(stopRes.code, 0);
@@ -1548,5 +1550,276 @@ test('CdpController handles Runtime.bindingCalled transcript requests and pushes
     assert.equal(sentExprs.length, 1);
   } finally {
     controller.stop();
+  }
+});
+
+test('buildCompactItems, canTriggerCompact, and context popover hint work as expected', () => {
+  const customCompactInfo = {
+    $typeName: 'exa.codeium_common_pb.SlashCommandInfo',
+    name: 'compact',
+    type: 1,
+    icon: 'collapse_all',
+  };
+  const fromCatalog = buildCompactItems([
+    { title: 'goal', info: { name: 'goal', type: 1 } },
+    { title: 'compact', info: customCompactInfo },
+  ]);
+  assert.equal(fromCatalog.length, 1);
+  assert.equal(fromCatalog[0].chunk.case, 'item');
+  assert.equal(fromCatalog[0].chunk.value.scopeItem.case, 'slashCommand');
+  assert.deepEqual(fromCatalog[0].chunk.value.scopeItem.value.info, customCompactInfo);
+  assert.deepEqual(fromCatalog[0].chunk.value.scopeItem.value.argumentValues, {});
+
+  const fallback = buildCompactItems([]);
+  assert.equal(fallback[0].chunk.value.scopeItem.value.info.name, 'compact');
+  assert.equal(fallback[0].chunk.value.scopeItem.value.info.type, 1);
+  assert.equal(fallback[0].chunk.value.scopeItem.value.info.icon, 'collapse_all');
+
+  assert.equal(canTriggerCompact(null).code, 'no-conversation');
+  assert.equal(canTriggerCompact({ conversationId: '_new' }).code, 'no-conversation');
+  assert.equal(canTriggerCompact({ conversationId: 'c1', status: 2, trajectorySlice: { totalStepsLength: 2 } }).code, 'busy');
+  assert.equal(canTriggerCompact({ conversationId: 'c1', status: 3, trajectorySlice: { totalStepsLength: 2 } }).code, 'busy');
+  assert.equal(canTriggerCompact({ conversationId: 'c1', status: 4, trajectorySlice: { totalStepsLength: 2 } }).code, 'busy');
+  assert.equal(canTriggerCompact({ conversationId: 'c1', status: 1, trajectorySlice: { totalStepsLength: 0 } }).code, 'empty');
+  assert.equal(
+    canTriggerCompact({ conversationId: 'c1', status: 1, trajectorySlice: { totalStepsLength: 3 } }, { sendDisabledReason: 'Select model' }).code,
+    'disabled'
+  );
+  assert.deepEqual(canTriggerCompact({ conversationId: 'c1', status: 1, trajectorySlice: { totalStepsLength: 3 } }, {}), { ok: true });
+
+  const metrics = computeMetricsCore(
+    {
+      conversationId: 'c-hint',
+      contextWindowUsage: { estimatedTokensUsed: 5000, maxContextTokens: 100000, tokenGroups: [] },
+    },
+    'c-hint'
+  );
+  const popHtml = renderPopoverHtmlCore('context', metrics);
+  assert.match(popHtml, /双击上下文百分比按钮可快速压缩 \(\/compact\)/);
+});
+
+test('double-clicking context pill invokes native /compact via composer sendQueuedMessage and respects busy/cooldown guards', async () => {
+  const cascadeId = 'conv-dbl-compact';
+  const sentPayloads = [];
+  const compactInfo = {
+    $typeName: 'exa.codeium_common_pb.SlashCommandInfo',
+    name: 'compact',
+    type: 1,
+    icon: 'collapse_all',
+  };
+  let stateObj = {
+    conversationId: cascadeId,
+    status: 1, // IDLE
+    trajectorySlice: {
+      totalStepsLength: 4,
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: { text: 'hello' } }, metadata: {} },
+        { step: { case: 'plannerResponse', value: { response: 'hi' } }, metadata: {} },
+      ],
+      generatorMetadatasInSlice: [],
+    },
+    contextWindowUsage: { estimatedTokensUsed: 32000, maxContextTokens: 100000, tokenGroups: [] },
+  };
+  const provider = {
+    getState: () => stateObj,
+    onDidChange: () => ({ dispose: () => {} }),
+  };
+
+  function makeInteractiveEl(tagName) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName,
+      id: '',
+      title: '',
+      children: [],
+      style: {},
+      classList: { contains: () => false },
+      attributes: attrs,
+      isConnected: true,
+      parentElement: null,
+      textContent: '',
+      innerHTML: '',
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      appendChild(ch) { ch.parentElement = this; this.children.push(ch); return ch; },
+      insertBefore(ch) { ch.parentElement = this; this.children.unshift(ch); return ch; },
+      append(...nodes) { for (const n of nodes) this.appendChild(n); },
+      remove() {},
+      getBoundingClientRect() { return { left: 900, right: 980, top: 10, bottom: 36, width: 80, height: 26 }; },
+      closest(sel) {
+        if (sel === '[data-testid="pane-titlebar-toolbar"]') return toolbarEl;
+        if (sel === '[data-agy-telemetry-bar]') return toolbarEl.querySelector(sel);
+        return null;
+      },
+      querySelector(sel) {
+        for (const ch of this.children) {
+          if (sel === '[data-agy-telemetry-bar]' && ch.hasAttribute?.('data-agy-telemetry-bar')) return ch;
+          if (sel.startsWith('[data-kind="') && ch.getAttribute?.('data-kind') === sel.slice(12, -2)) return ch;
+          const r = ch.querySelector?.(sel);
+          if (r) return r;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'div.relative.self-stretch.flex-grow.min-h-0') return [chatDiv];
+        if (sel === '[contenteditable="true"][data-lexical-editor="true"]') return [editorEl];
+        return [];
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async dispatch(type, evt = {}) {
+        const event = {
+          type,
+          button: 0,
+          detail: type === 'dblclick' ? 2 : 1,
+          preventDefault() {},
+          stopPropagation() {},
+          ...evt,
+        };
+        for (const fn of listeners.get(type) || []) {
+          await fn(event);
+        }
+      },
+      contains() { return false; },
+    };
+    return el;
+  }
+
+  const rootEl = makeInteractiveEl('DIV');
+  rootEl.id = 'root';
+  const paneEl = makeInteractiveEl('DIV');
+  paneEl.hasAttribute = (k) => k === 'data-split-overlaid';
+  paneEl.attributes.set('data-split-overlaid', '');
+
+  const toolbarEl = makeInteractiveEl('DIV');
+  const actionGroup = makeInteractiveEl('DIV');
+  const moreBtn = makeInteractiveEl('BUTTON');
+  moreBtn.__reactFiber$test = { memoizedProps: { cascadeId }, return: null };
+  const chatDiv = makeInteractiveEl('DIV');
+  chatDiv.__reactFiber$test = {
+    memoizedProps: { value: { cascadeContext: { state: { agentStateProvider: provider } } } },
+    return: null,
+  };
+  const editorEl = makeInteractiveEl('DIV');
+  editorEl.__reactFiber$test = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        cascadeId,
+        slashCommandItems: [{ title: 'compact', info: compactInfo }],
+        sendQueuedMessage: async (payload) => {
+          sentPayloads.push(payload);
+          return { status: 'sent', cascadeId };
+        },
+      },
+      return: null,
+    },
+  };
+
+  actionGroup.appendChild(moreBtn);
+  toolbarEl.appendChild(actionGroup);
+  paneEl.appendChild(toolbarEl);
+  paneEl.appendChild(chatDiv);
+  paneEl.appendChild(editorEl);
+
+  const bodyEl = makeInteractiveEl('BODY');
+  const createdById = new Map();
+  let rafCb = null;
+
+  const sandbox = {
+    console,
+    Map,
+    Set,
+    Array,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Object,
+    JSON,
+    Promise,
+    Date,
+    RegExp,
+    AbortController,
+    MutationObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    location: { pathname: '/' },
+    window: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    innerWidth: 1280,
+    innerHeight: 800,
+    requestAnimationFrame: (cb) => { rafCb = cb; return 1; },
+    cancelAnimationFrame: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+    document: {
+      head: makeInteractiveEl('HEAD'),
+      body: bodyEl,
+      getElementById: (id) => (id === 'root' ? rootEl : (createdById.get(id) ?? null)),
+      createElement: (tag) => {
+        const el = makeInteractiveEl(tag.toUpperCase());
+        return new Proxy(el, {
+          set(target, prop, value) {
+            target[prop] = value;
+            if (prop === 'id' && value) createdById.set(value, el);
+            return true;
+          },
+        });
+      },
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel === 'button[data-testid="titlebar-more-actions"]') return [moreBtn];
+        if (sel === '[contenteditable="true"][data-lexical-editor="true"]') return [editorEl];
+        return [];
+      },
+      addEventListener() {},
+    },
+  };
+  sandbox.window = sandbox;
+
+  const script = buildInjectionScript('test-tok-dbl');
+  vm.runInNewContext(script, sandbox, { filename: 'telemetry-dblclick-test.js' });
+  if (typeof rafCb === 'function') rafCb();
+
+  try {
+    const ctxBtn = toolbarEl.querySelector('[data-kind="context"]');
+    assert.ok(ctxBtn);
+    assert.match(ctxBtn.title, /双击/);
+
+    // 1. Busy state refuses to interrupt running AI
+    stateObj = { ...stateObj, status: 2 };
+    await ctxBtn.dispatch('dblclick');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentPayloads.length, 0);
+    const toastBusy = sandbox.document.getElementById('agy-telemetry-toast');
+    assert.ok(toastBusy);
+    assert.match(toastBusy.innerHTML, /正在生成中/);
+
+    // 2. Idle state triggers native /compact via sendQueuedMessage
+    stateObj = { ...stateObj, status: 1 };
+    await ctxBtn.dispatch('dblclick');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sentPayloads.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(sentPayloads[0].media)), []);
+    assert.equal(sentPayloads[0].items[0].chunk.case, 'item');
+    assert.equal(sentPayloads[0].items[0].chunk.value.scopeItem.case, 'slashCommand');
+    assert.deepEqual(JSON.parse(JSON.stringify(sentPayloads[0].items[0].chunk.value.scopeItem.value.info)), compactInfo);
+    assert.match(sandbox.document.getElementById('agy-telemetry-toast').innerHTML, /\/compact/);
+
+    // 3. Immediate duplicate double-click within cooldown is ignored
+    await ctxBtn.dispatch('dblclick');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentPayloads.length, 1);
+  } finally {
+    sandbox.__agy_telemetry_dispose?.();
   }
 });
