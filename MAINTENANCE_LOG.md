@@ -4,6 +4,33 @@ All notable maintenance updates, optimizations, and version bumps for `agy-telem
 
 ---
 
+## [v1.5.0] - 2026-12-06 14:54
+
+### Summary
+- **新增云端项目（Cloud Sessions）上下文用量、展开明细与全量历史统计支持**：
+  - **背景**：云端会话由远程后端托管，`state.contextWindowUsage` 与 `state.costSummary` 均为空、本地不存在 `transcript.jsonl`，且 `getCascadeTrajectory` 在云端代理下返回 `unimplemented` 导致长对话无法回填早期步骤，进而使上下文占比、容量、展开明细以及长对话总用量缺失或偏小。
+  - **实现**：
+    1. 在 [lib/telemetry-core.js](lib/telemetry-core.js) 新增 `resolveStepMaxContextTokens`、`resolveFallbackMaxContextTokens`、`computeStepChatWeights`、`apportionChatBreakdown`、`ingestTrajectoryStepsHistory` 与 `sessionStepHistory` 增量历史缓存：当 `state.contextWindowUsage` 缺失时，直接从最新有效 `plannerResponse` 的 `modelUsage`（`inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens`）读取真实上下文已用 token 数，并从 `metadata.modelInfo.maxTokens`（及 `truncationThresholdTokens` / 模型家族兜底）读取模型最大上下文容量。
+    2. 在缺乏 `tokenGroups` 的云端会话中，通过首轮基准请求自动推算固定「指令与工具 (估算)」占比并拆分出「对话消息」，结合全量步骤权重继续提供可展开的「用户输入 (估算) / 模型回复 (估算) / 工具记录 (估算)」明细与进度条展示（弹窗标题附带轻量的「推算」标记），同时将早期步骤的模型耗时、工具耗时、TTFT、输出采样与轮次无重复合并入「会话统计」与「Token 用量」。
+    3. 在 [index.js](index.js) 捕获 `createAgentStateProviderForConvo` 并在 `maybeBackfillHistory` 中新增 `backfillViaStreamPages` 兜底：当 `getCascadeTrajectory` 在云端返回未实现或空数据时，自动通过独立临时流调用 `requestPageUpdate` 分页拉取第 0 步起历史轨迹（`PAGE_SIZE = 300`），写入全量缓存后立即释放临时流，不干扰当前界面滚动与 DOM。
+- **版本升级 (`1.4.0 -> 1.5.0`)**：同步更新 `package.json`、`agy-plugin.json`、`test/agy-telemetry.test.js` 与分发包 `dist/agy-telemetry-v1.5.0.zip`。
+
+### Files Changed
+- `agy-telemetry/lib/telemetry-core.js` — 新增云端上下文用量/上限推算、`sessionStepHistory` 全量合并与云端推算视图渲染逻辑。
+- `agy-telemetry/index.js` — 捕获 `createAgentStateProviderForConvo`，新增 `backfillViaStreamPages`（`requestPageUpdate` 分页回填）及 `.agy-pop-est-tag` 样式。
+- `agy-telemetry/package.json`, `agy-telemetry/agy-plugin.json` — 版本由 `1.4.0` 升至 `1.5.0`，更新插件描述。
+- `agy-telemetry/test/agy-telemetry.test.js` — 同步 `1.5.0` 版本断言，新增云端无 `contextWindowUsage` 上下文推算与展开渲染测试、以及 `getCascadeTrajectory` 未实现时 `requestPageUpdate` 分页回填 VM 集成测试（共 22 项）。
+- `agy-telemetry/dist/agy-telemetry-v1.5.0.zip` — 由 `scripts/package.py` 构建并校验通过的新版本分发包（自动清理旧 `v1.4.0` 包）。
+- `agy-telemetry/MAINTENANCE_LOG.md` — 新增 `v1.5.0` 维护条目。
+
+### Verification
+- `node --check index.js; node --check lib/cdp.js; node --check lib/service.js; node --check lib/telemetry-core.js; node --check lib/transcript.js; node --check test/agy-telemetry.test.js` -> 全部通过（exit 0）。
+- `node --test test/agy-telemetry.test.js` -> `22 passed; 0 failed`。
+- `python scripts/package.py` -> `[OK] agy-telemetry-v1.5.0.zip | v1.5.0 | files=7 | size=40764 | sha256=ddb30f3f22a341584ee4d1504983b38fde570adc52342d253d0f1da828bb31c6`。
+- 实机云端会话只读核验（`127.0.0.1:9794`，`fc93ee53-af22-47f8-86b6-9d5470b3628b`）-> `computeMetricsCore` 成功输出 `ctxUsed: 78920, ctxMax: 1048576, ctxPct: 8, ctxEstimated: true, instructionTokens: 20826, chatTokens: 58094, totalTokens: 23116083, cacheHitPct: 95, modelName: "gemini-4-neon-high"`。
+
+---
+
 ## [v1.4.0] - 2026-12-03 23:16
 
 ### Summary

@@ -112,6 +112,7 @@ function buildInjectionScript(token) {
   const learnedModelNames = new Map();
   const sessionModelHistory = new Map();
   const sessionUsageHistory = new Map();
+  const sessionStepHistory = new Map();
   const sessionTranscriptHistory = new Map();
   const transcriptLastPollAt = new Map();
   const backfilledUpTo = new Map();
@@ -121,6 +122,7 @@ function buildInjectionScript(token) {
   const compactCooldownUntil = new Map();
   let cachedClientModelConfigs = [];
   let cachedGetCascadeTrajectory = null;
+  let cachedCreateAgentStateProviderForConvo = null;
   let cachedSendUserCascadeMessage = null;
   let cachedReduxStore = null;
   let lastPersistedModelSnapshot = '';
@@ -393,7 +395,19 @@ function buildInjectionScript(token) {
         flex-shrink: 0;
         transition: background-color 130ms ease, color 130ms ease;
       }
-      body.theme-dark .agy-pop-badge {
+      .agy-pop-est-tag {
+        font-family: var(--font-sans, system-ui, sans-serif);
+        font-size: 10px;
+        font-weight: 500;
+        line-height: 1;
+        padding: 2px 5px;
+        border-radius: 999px;
+        background: var(--secondary, rgba(10, 10, 12, 0.07));
+        color: var(--muted-foreground, #71717a);
+        flex-shrink: 0;
+      }
+      body.theme-dark .agy-pop-badge,
+      body.theme-dark .agy-pop-est-tag {
         background: rgba(255, 255, 255, 0.1);
         color: #a1a1aa;
       }
@@ -565,6 +579,7 @@ function buildInjectionScript(token) {
     fmtCapacityTokens,
     collectSessionModels,
     ingestTrajectoryStepsUsage,
+    ingestTrajectoryStepsHistory,
     computeMetricsCore,
     renderPopoverHtmlCore,
     buildCompactItems,
@@ -626,8 +641,35 @@ ${TELEMETRY_CORE_SOURCE}
     return null;
   }
 
+  function captureAgentServiceFromValue(val) {
+    if (!val || typeof val !== 'object') return;
+    captureClientModelConfigs(val);
+    if (!cachedGetCascadeTrajectory && typeof val.getCascadeTrajectory === 'function') {
+      cachedGetCascadeTrajectory = val.getCascadeTrajectory;
+    }
+    if (!cachedCreateAgentStateProviderForConvo && typeof val.createAgentStateProviderForConvo === 'function') {
+      cachedCreateAgentStateProviderForConvo = val.createAgentStateProviderForConvo;
+    }
+    if (!cachedSendUserCascadeMessage && typeof val.sendUserCascadeMessage === 'function') {
+      cachedSendUserCascadeMessage = val.sendUserCascadeMessage;
+    }
+    if (!cachedReduxStore && val.store && typeof val.store.getState === 'function') {
+      cachedReduxStore = val.store;
+    }
+  }
+
+  function hasAllAgentServices() {
+    return Boolean(
+      cachedGetCascadeTrajectory &&
+      cachedCreateAgentStateProviderForConvo &&
+      cachedSendUserCascadeMessage &&
+      cachedReduxStore &&
+      cachedClientModelConfigs.length > 0
+    );
+  }
+
   function ensureAgentServiceFromRoot(startEl) {
-    if (cachedGetCascadeTrajectory && cachedSendUserCascadeMessage && cachedReduxStore && cachedClientModelConfigs.length > 0) return;
+    if (hasAllAgentServices()) return;
     const root = findHostRootFiber(startEl);
     if (!root) return;
     const queue = [root];
@@ -636,20 +678,8 @@ ${TELEMETRY_CORE_SOURCE}
       const f = queue.shift();
       if (!f) continue;
       visited++;
-      const val = f.memoizedProps?.value;
-      if (val && typeof val === 'object') {
-        captureClientModelConfigs(val);
-        if (!cachedGetCascadeTrajectory && typeof val.getCascadeTrajectory === 'function') {
-          cachedGetCascadeTrajectory = val.getCascadeTrajectory;
-        }
-        if (!cachedSendUserCascadeMessage && typeof val.sendUserCascadeMessage === 'function') {
-          cachedSendUserCascadeMessage = val.sendUserCascadeMessage;
-        }
-        if (!cachedReduxStore && val.store && typeof val.store.getState === 'function') {
-          cachedReduxStore = val.store;
-        }
-      }
-      if (cachedGetCascadeTrajectory && cachedSendUserCascadeMessage && cachedReduxStore && cachedClientModelConfigs.length > 0) break;
+      captureAgentServiceFromValue(f.memoizedProps?.value);
+      if (hasAllAgentServices()) break;
       let ch = f.child;
       while (ch) {
         queue.push(ch);
@@ -710,16 +740,7 @@ ${TELEMETRY_CORE_SOURCE}
     let peekProvider = null;
     for (let i = 0; i < 400 && curr; i++) {
       const val = curr.memoizedProps?.value;
-      captureClientModelConfigs(val);
-      if (!cachedGetCascadeTrajectory && typeof val?.getCascadeTrajectory === 'function') {
-        cachedGetCascadeTrajectory = val.getCascadeTrajectory;
-      }
-      if (!cachedSendUserCascadeMessage && typeof val?.sendUserCascadeMessage === 'function') {
-        cachedSendUserCascadeMessage = val.sendUserCascadeMessage;
-      }
-      if (!cachedReduxStore && val?.store && typeof val.store.getState === 'function') {
-        cachedReduxStore = val.store;
-      }
+      captureAgentServiceFromValue(val);
       if (!foundProvider) {
         const asp = val?.cascadeContext?.state?.agentStateProvider;
         if (asp && typeof asp.getState === 'function') {
@@ -734,7 +755,7 @@ ${TELEMETRY_CORE_SOURCE}
           }
         }
       }
-      if (foundProvider && cachedClientModelConfigs.length > 0 && cachedGetCascadeTrajectory && cachedSendUserCascadeMessage && cachedReduxStore) break;
+      if (foundProvider && hasAllAgentServices()) break;
       curr = curr.return;
     }
     return foundProvider || peekProvider;
@@ -954,13 +975,150 @@ ${TELEMETRY_CORE_SOURCE}
     } catch {}
   }
 
-  function maybeBackfillHistory(cascadeId, state) {
+  function waitForProviderState(prov, predicate, timeoutMs = 3000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let sub = null;
+      let tid = null;
+      const finish = (matched) => {
+        if (settled) return;
+        settled = true;
+        if (tid) {
+          clearTimeout(tid);
+          pendingTimers.delete(tid);
+          tid = null;
+        }
+        try { disposeSub(sub); } catch {}
+        resolve(matched);
+      };
+      try {
+        if (predicate(prov.getState())) {
+          finish(true);
+          return;
+        }
+      } catch {}
+      if (typeof prov.onDidChange === 'function') {
+        sub = prov.onDidChange((st) => {
+          try {
+            if (predicate(st)) finish(true);
+          } catch {}
+        });
+      }
+      tid = later(() => {
+        tid = null;
+        finish(false);
+      }, timeoutMs);
+    });
+  }
+
+  async function backfillViaStreamPages(cascadeId, state, totalLen, sliceStart, uiProvider) {
+    const ingestSlice = (sliceSteps, sliceGenMetas, offset) => {
+      if (!Array.isArray(sliceSteps) || sliceSteps.length === 0) return;
+      ingestTrajectoryStepsHistory(
+        { sessionUsageHistory, sessionStepHistory },
+        cascadeId,
+        sliceSteps,
+        offset,
+        sliceGenMetas,
+        sliceStart
+      );
+      collectSessionModels(
+        {
+          costSummary: state?.costSummary,
+          trajectorySlice: {
+            stepsInSlice: sliceSteps,
+            generatorMetadatasInSlice: sliceGenMetas,
+          },
+        },
+        cascadeId,
+        {
+          clientModelConfigs: cachedClientModelConfigs,
+          learnedModelNames,
+          sessionModelHistory,
+        }
+      );
+    };
+
+    if (typeof cachedCreateAgentStateProviderForConvo === 'function') {
+      const tempProv = cachedCreateAgentStateProviderForConvo(cascadeId);
+      if (tempProv && typeof tempProv.getState === 'function') {
+        try {
+          await waitForProviderState(
+            tempProv,
+            (st) => Array.isArray(st?.trajectorySlice?.stepsInSlice) && st.trajectorySlice.stepsInSlice.length > 0,
+            3500
+          );
+          if (abort.signal.aborted) return null;
+
+          const initTs = tempProv.getState()?.trajectorySlice || {};
+          const initSteps = Array.isArray(initTs.stepsInSlice) ? initTs.stepsInSlice : [];
+          const initGenMetas = Array.isArray(initTs.generatorMetadatasInSlice) ? initTs.generatorMetadatasInSlice : [];
+          const initTotal = Number(initTs.totalStepsLength || totalLen || initSteps.length || 0);
+          const initRawStart = Number(initTs.stepsSlice?.startIndex);
+          const initStart = Number.isFinite(initRawStart) && initRawStart >= 0
+            ? initRawStart
+            : Math.max(0, initTotal - initSteps.length);
+
+          if (initSteps.length > 0) {
+            ingestSlice(initSteps, initGenMetas, initStart);
+          }
+
+          let maxCoveredEnd = initStart + initSteps.length;
+          if (initStart > 0 && typeof tempProv.requestPageUpdate === 'function') {
+            const PAGE_SIZE = 300;
+            const targetEnd = Math.min(initStart, 3000);
+            for (let start = 0; start < targetEnd; start += PAGE_SIZE) {
+              if (abort.signal.aborted) break;
+              const end = Math.min(targetEnd, start + PAGE_SIZE);
+              await tempProv.requestPageUpdate({ startIndex: start, endIndexExclusive: end });
+              await waitForProviderState(tempProv, (st) => {
+                const sl = st?.trajectorySlice;
+                const sArr = sl?.stepsInSlice;
+                if (!Array.isArray(sArr) || sArr.length === 0) return false;
+                const rs = Number(sl?.stepsSlice?.startIndex);
+                return Number.isFinite(rs) && rs >= start && rs <= start + 1;
+              }, 3000);
+              if (abort.signal.aborted) break;
+
+              const curTs = tempProv.getState()?.trajectorySlice || {};
+              const curSteps = Array.isArray(curTs.stepsInSlice) ? curTs.stepsInSlice : [];
+              const curGenMetas = Array.isArray(curTs.generatorMetadatasInSlice) ? curTs.generatorMetadatasInSlice : [];
+              const curRawStart = Number(curTs.stepsSlice?.startIndex);
+              const curStart = Number.isFinite(curRawStart) && curRawStart >= 0 ? curRawStart : start;
+              if (curSteps.length === 0) break;
+
+              ingestSlice(curSteps, curGenMetas, curStart);
+              maxCoveredEnd = Math.max(maxCoveredEnd, curStart + curSteps.length);
+              if (curStart + curSteps.length >= targetEnd) break;
+            }
+          }
+
+          if (maxCoveredEnd > 0) {
+            return { coveredUpTo: Math.max(maxCoveredEnd, totalLen) };
+          }
+        } finally {
+          try { tempProv.dispose?.(); } catch {}
+        }
+      }
+    }
+
+    if (uiProvider && typeof uiProvider.requestPageUpdate === 'function' && totalLen > 0 && totalLen <= 500) {
+      await uiProvider.requestPageUpdate({ startIndex: 0, endIndexExclusive: totalLen });
+      return { coveredUpTo: totalLen };
+    }
+    return null;
+  }
+
+  function maybeBackfillHistory(cascadeId, state, provider) {
     if (!cascadeId) return;
     requestTranscriptSync(cascadeId);
-    if (typeof cachedGetCascadeTrajectory !== 'function') {
+    if (typeof cachedGetCascadeTrajectory !== 'function' || typeof cachedCreateAgentStateProviderForConvo !== 'function') {
       ensureAgentServiceFromRoot(document.body);
     }
-    if (typeof cachedGetCascadeTrajectory !== 'function') return;
+    const canRpcBackfill = typeof cachedGetCascadeTrajectory === 'function';
+    const canStreamBackfill = typeof cachedCreateAgentStateProviderForConvo === 'function'
+      || (provider && typeof provider.requestPageUpdate === 'function');
+    if (!canRpcBackfill && !canStreamBackfill) return;
     const ts = state?.trajectorySlice;
     const steps = Array.isArray(ts?.stepsInSlice) ? ts.stepsInSlice : [];
     const totalLen = Number(ts?.totalStepsLength || steps.length || 0);
@@ -979,6 +1137,7 @@ ${TELEMETRY_CORE_SOURCE}
     backfillInFlight.add(cascadeId);
 
     function fetchAndIngest(verbosity) {
+      if (!canRpcBackfill) return Promise.resolve({ allSteps: [], allGenMetas: [], summary: { recordedSteps: 0, earlyPlannerCount: 0, earlyUsageCount: 0, totalPlannerCount: 0 } });
       const req = verbosity === undefined ? { cascadeId } : { cascadeId, verbosity };
       return Promise.resolve()
         .then(() => cachedGetCascadeTrajectory(req))
@@ -989,7 +1148,14 @@ ${TELEMETRY_CORE_SOURCE}
           if (allSteps.length === 0) {
             return { allSteps, allGenMetas, summary: { recordedSteps: 0, earlyPlannerCount: 0, earlyUsageCount: 0, totalPlannerCount: 0 } };
           }
-          const summary = ingestTrajectoryStepsUsage(sessionUsageHistory, cascadeId, allSteps, 0, allGenMetas, sliceStart);
+          const summary = ingestTrajectoryStepsHistory(
+            { sessionUsageHistory, sessionStepHistory },
+            cascadeId,
+            allSteps,
+            0,
+            allGenMetas,
+            sliceStart
+          );
           return { allSteps, allGenMetas, summary };
         });
     }
@@ -1006,9 +1172,12 @@ ${TELEMETRY_CORE_SOURCE}
         }
         return result;
       })
-      .then((result) => {
-        if (!result || abort.signal.aborted) return;
-        const { allSteps, allGenMetas, summary } = result;
+      .catch(() => null)
+      .then(async (result) => {
+        if (abort.signal.aborted) return;
+        const allSteps = result?.allSteps || [];
+        const allGenMetas = result?.allGenMetas || [];
+        const summary = result?.summary;
         if (allSteps.length > 0 && (summary.recordedSteps > 0 || summary.totalPlannerCount === 0)) {
           collectSessionModels(
             {
@@ -1027,6 +1196,15 @@ ${TELEMETRY_CORE_SOURCE}
           );
           persistModelHistory();
           backfilledUpTo.set(cascadeId, allSteps.length);
+          scheduleSync();
+          return;
+        }
+        // Cloud sessions do not implement GetCascadeTrajectory; fall back to stream requestPageUpdate.
+        const streamRes = await backfillViaStreamPages(cascadeId, state, totalLen, sliceStart, provider);
+        if (abort.signal.aborted) return;
+        if (streamRes && streamRes.coveredUpTo > 0) {
+          persistModelHistory();
+          backfilledUpTo.set(cascadeId, streamRes.coveredUpTo);
           scheduleSync();
         } else {
           backfillCooldownUntil.set(cascadeId, Date.now() + 15_000);
@@ -1099,6 +1277,7 @@ ${TELEMETRY_CORE_SOURCE}
       learnedModelNames,
       sessionModelHistory,
       sessionUsageHistory,
+      sessionStepHistory,
       sessionTranscriptHistory,
     });
     persistModelHistory();
@@ -1401,7 +1580,7 @@ ${TELEMETRY_CORE_SOURCE}
       if (!provider) continue;
 
       const state = provider.getState();
-      maybeBackfillHistory(cascadeId, state);
+      maybeBackfillHistory(cascadeId, state, provider);
       const metrics = computeMetrics(state, cascadeId);
       updateBar(bar, cascadeId, metrics);
     }
@@ -1473,6 +1652,7 @@ ${TELEMETRY_CORE_SOURCE}
     learnedModelNames.clear();
     sessionModelHistory.clear();
     sessionUsageHistory.clear();
+    sessionStepHistory.clear();
     sessionTranscriptHistory.clear();
     transcriptLastPollAt.clear();
     backfilledUpTo.clear();
@@ -1482,6 +1662,7 @@ ${TELEMETRY_CORE_SOURCE}
     compactCooldownUntil.clear();
     cachedClientModelConfigs = [];
     cachedGetCascadeTrajectory = null;
+    cachedCreateAgentStateProviderForConvo = null;
     cachedSendUserCascadeMessage = null;
     cachedReduxStore = null;
     lastPersistedModelSnapshot = '';

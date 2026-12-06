@@ -17,6 +17,7 @@ const {
   estimateChatBreakdown,
   collectSessionModels,
   ingestTrajectoryStepsUsage,
+  ingestTrajectoryStepsHistory,
   resolveCostSummaryTokens,
   computeMetricsCore,
   renderPopoverHtmlCore,
@@ -113,7 +114,7 @@ test('manifest, package.json, injection script, and processMatch satisfy AGY con
 
   assert.equal(agyManifest.schemaVersion, 1);
   assert.equal(agyManifest.id, 'agy-telemetry');
-  assert.equal(pkg.version, '1.4.0');
+  assert.equal(pkg.version, '1.5.0');
   assert.equal(agyManifest.version, pkg.version);
   assert.equal(pkg.author, 'HaoAn');
   assert.equal(agyManifest.author, 'HaoAn');
@@ -316,7 +317,7 @@ test('daemon lifecycle: start, health (<1.2s), idempotent re-attach, status, and
     assert.equal(health.statusCode, 200);
     assert.ok(health.elapsedMs < 1200);
     assert.equal(health.body.service, 'agy-telemetry');
-    assert.equal(health.body.version, '1.4.0');
+    assert.equal(health.body.version, '1.5.0');
 
     const dup = await runNodeCli(['--daemon'], env);
     assert.equal(dup.code, 0);
@@ -324,7 +325,7 @@ test('daemon lifecycle: start, health (<1.2s), idempotent re-attach, status, and
 
     const statusRes = await runNodeCli(['--status'], env);
     assert.equal(statusRes.code, 0);
-    assert.equal(JSON.parse(statusRes.stdout).version, '1.4.0');
+    assert.equal(JSON.parse(statusRes.stdout).version, '1.5.0');
 
     const stopRes = await runNodeCli(['--stop'], env);
     assert.equal(stopRes.code, 0);
@@ -1819,6 +1820,353 @@ test('double-clicking context pill invokes native /compact via composer sendQueu
     await ctxBtn.dispatch('dblclick');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(sentPayloads.length, 1);
+  } finally {
+    sandbox.__agy_telemetry_dispose?.();
+  }
+});
+
+test('cloud session without contextWindowUsage estimates ctxUsed, ctxMax, instructionTokens, and expanded chat breakdown', () => {
+  const cloudState = {
+    conversationId: 'cloud-sess-1',
+    turns: [{ startStepIndex: 0 }],
+    trajectorySlice: {
+      totalStepsLength: 5,
+      stepsSlice: { startIndex: 0 },
+      generatorMetadatasInSlice: [
+        {
+          plannerConfig: { planModel: 1532, modelName: 'Gemini 4 Neon (High)' },
+        },
+      ],
+      stepsInSlice: [
+        {
+          step: { case: 'userInput', value: { userResponse: 'A'.repeat(3800) } },
+        },
+        {
+          step: { case: 'plannerResponse', value: { response: 'B'.repeat(1200) } },
+          metadata: {
+            generatorModel: 326,
+            modelInfo: { modelName: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', maxTokens: 1048576 },
+            modelUsage: { inputTokens: '23000', cacheReadTokens: '0', outputTokens: '500', thinkingOutputTokens: '100', responseOutputTokens: '400' },
+            createdAt: { seconds: 1000, nanos: 0 },
+            viewableAt: { seconds: 1001, nanos: 0 },
+            finishedGeneratingAt: { seconds: 1003, nanos: 0 },
+          },
+        },
+        {
+          step: { case: 'runCommand', value: { commandLine: 'ls', output: 'C'.repeat(4000) } },
+          metadata: { startedAt: { seconds: 1004, nanos: 0 }, completedAt: { seconds: 1006, nanos: 0 } },
+        },
+        {
+          step: { case: 'plannerResponse', value: { response: 'D'.repeat(2400) } },
+          metadata: {
+            generatorModel: 326,
+            modelInfo: { modelName: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)', maxTokens: 1048576 },
+            modelUsage: { inputTokens: '10000', cacheReadTokens: '460000', outputTokens: '807', thinkingOutputTokens: '207', responseOutputTokens: '600' },
+            createdAt: { seconds: 1007, nanos: 0 },
+            viewableAt: { seconds: 1008, nanos: 0 },
+            finishedGeneratingAt: { seconds: 1011, nanos: 0 },
+          },
+        },
+        {
+          // Streaming step without modelUsage yet must not wipe out latest known context usage
+          step: { case: 'plannerResponse', value: { response: '' } },
+          metadata: { generatorModel: 326, createdAt: { seconds: 1012, nanos: 0 } },
+        },
+      ],
+    },
+  };
+
+  const sessionUsageHistory = new Map();
+  const sessionStepHistory = new Map();
+  const m = computeMetricsCore(cloudState, 'cloud-sess-1', {
+    sessionUsageHistory,
+    sessionStepHistory,
+    now: 1013000,
+  });
+
+  // 10000 + 460000 + 807 = 470807; 470807 / 1048576 ~= 45%
+  assert.equal(m.ctxUsed, 470807);
+  assert.equal(m.ctxMax, 1048576);
+  assert.equal(m.ctxPct, 45);
+  assert.equal(m.ctxEstimated, true);
+  // Step 0 userInput ~3800/3.8 = 1000 -> instructionTokens = 23000 - 1000 = 22000
+  assert.equal(m.instructionTokens, 22000);
+  assert.equal(m.chatTokens, 470807 - 22000);
+  assert.equal(m.chatEstimate.hasEstimate, true);
+  assert.equal(m.chatEstimate.userTokens + m.chatEstimate.modelTokens + m.chatEstimate.toolTokens, m.chatTokens);
+  assert.equal(m.modelName, 'gemini-4-neon-high');
+
+  const html = renderPopoverHtmlCore('context', m, { expandedKey: 'chat' });
+  assert.match(html, /上下文已用/);
+  assert.match(html, /推算/);
+  assert.match(html, /45%/);
+  assert.match(html, /~471K \/ 1M/);
+  assert.match(html, /指令与工具 \(估算\)/);
+  assert.match(html, /~22K/);
+  assert.match(html, /对话消息/);
+  assert.match(html, /用户输入 \(估算\)/);
+  assert.match(html, /模型回复 \(估算\)/);
+  assert.match(html, /工具记录 \(估算\)/);
+  assert.match(html, /gemini-4-neon-high/);
+});
+
+test('injected script falls back to createAgentStateProviderForConvo + requestPageUpdate when cloud getCascadeTrajectory is unimplemented', async () => {
+  const cascadeId = 'cloud-backfill-1';
+  const allSteps = [
+    {
+      step: { case: 'userInput', value: { userResponse: 'U'.repeat(1900) } },
+    },
+    {
+      step: { case: 'plannerResponse', value: { response: 'P1'.repeat(600) } },
+      metadata: {
+        generatorModel: 326,
+        modelInfo: { modelName: 'gemini-4-hydrogen-high', maxTokens: 1048576 },
+        modelUsage: { inputTokens: '16500', cacheReadTokens: '0', outputTokens: '400' },
+        createdAt: { seconds: 100, nanos: 0 },
+        viewableAt: { seconds: 101, nanos: 0 },
+        finishedGeneratingAt: { seconds: 103, nanos: 0 },
+      },
+    },
+    {
+      step: { case: 'runCommand', value: { output: 'T1'.repeat(1500) } },
+      metadata: { startedAt: { seconds: 104, nanos: 0 }, completedAt: { seconds: 107, nanos: 0 } },
+    },
+    {
+      step: { case: 'userInput', value: { userResponse: 'U2'.repeat(500) } },
+    },
+    {
+      step: { case: 'plannerResponse', value: { response: 'P2'.repeat(1200) } },
+      metadata: {
+        generatorModel: 326,
+        modelInfo: { modelName: 'gemini-4-hydrogen-high', maxTokens: 1048576 },
+        modelUsage: { inputTokens: '4000', cacheReadTokens: '200000', outputTokens: '500' },
+        createdAt: { seconds: 110, nanos: 0 },
+        viewableAt: { seconds: 111, nanos: 0 },
+        finishedGeneratingAt: { seconds: 114, nanos: 0 },
+      },
+    },
+  ];
+
+  let uiState = {
+    conversationId: cascadeId,
+    turns: [{ startStepIndex: 0 }], // partial turns on cloud
+    trajectorySlice: {
+      totalStepsLength: 5,
+      stepsSlice: { startIndex: 3 },
+      generatorMetadatasInSlice: [{ plannerConfig: { planModel: 1525, modelName: 'Gemini 4 Hydrogen (High)' } }],
+      stepsInSlice: allSteps.slice(3),
+    },
+  };
+
+  const uiProvider = {
+    getState: () => uiState,
+    onDidChange: () => ({ dispose() {} }),
+  };
+
+  let tempDisposed = false;
+  let pageRequested = false;
+  const pageRequests = [];
+
+  function createStreamProvider() {
+    let curSliceStart = 3;
+    let curSteps = allSteps.slice(3);
+    const listeners = new Set();
+    const prov = {
+      getState: () => ({
+        conversationId: cascadeId,
+        trajectorySlice: {
+          totalStepsLength: 5,
+          stepsSlice: { startIndex: curSliceStart },
+          generatorMetadatasInSlice: uiState.trajectorySlice.generatorMetadatasInSlice,
+          stepsInSlice: curSteps,
+        },
+      }),
+      onDidChange: (cb) => {
+        listeners.add(cb);
+        return { dispose: () => listeners.delete(cb) };
+      },
+      requestPageUpdate: async (bounds) => {
+        pageRequested = true;
+        pageRequests.push(bounds);
+        curSliceStart = bounds.startIndex;
+        curSteps = allSteps.slice(bounds.startIndex, bounds.endIndexExclusive);
+        const st = prov.getState();
+        for (const cb of listeners) cb(st);
+        return {};
+      },
+      dispose: () => {
+        tempDisposed = true;
+        listeners.clear();
+      },
+    };
+    return prov;
+  }
+
+  function makeEl(tagName) {
+    const attrs = new Map();
+    const listeners = new Map();
+    return {
+      tagName,
+      id: '',
+      title: '',
+      children: [],
+      style: {},
+      classList: { contains: () => false },
+      attributes: attrs,
+      isConnected: true,
+      parentElement: null,
+      textContent: '',
+      innerHTML: '',
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      appendChild(ch) { ch.parentElement = this; this.children.push(ch); return ch; },
+      insertBefore(ch) { ch.parentElement = this; this.children.unshift(ch); return ch; },
+      remove() {},
+      getBoundingClientRect() { return { left: 900, right: 980, top: 10, bottom: 36, width: 80, height: 26 }; },
+      closest(sel) {
+        if (sel === '[data-testid="pane-titlebar-toolbar"]') return toolbarEl;
+        return null;
+      },
+      querySelector(sel) {
+        for (const ch of this.children) {
+          if (sel === '[data-agy-telemetry-bar]' && ch.hasAttribute?.('data-agy-telemetry-bar')) return ch;
+          if (sel.startsWith('[data-kind="') && ch.getAttribute?.('data-kind') === sel.slice(12, -2)) return ch;
+          const r = ch.querySelector?.(sel);
+          if (r) return r;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'div.relative.self-stretch.flex-grow.min-h-0') return [chatDiv];
+        return [];
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+    };
+  }
+
+  const rootEl = makeEl('DIV');
+  rootEl.id = 'root';
+  const paneEl = makeEl('DIV');
+  paneEl.hasAttribute = (k) => k === 'data-split-overlaid';
+  const toolbarEl = makeEl('DIV');
+  const actionGroup = makeEl('DIV');
+  const moreBtn = makeEl('BUTTON');
+  moreBtn.__reactFiber$test = { memoizedProps: { cascadeId }, return: null };
+  const chatDiv = makeEl('DIV');
+  chatDiv.__reactFiber$test = {
+    memoizedProps: {
+      value: {
+        getCascadeTrajectory: async () => {
+          throw new Error('ConnectError: [unimplemented] unimplemented: cloudproxy: GetConversation: unimplemented');
+        },
+        createAgentStateProviderForConvo: () => createStreamProvider(),
+        cascadeContext: { state: { agentStateProvider: uiProvider } },
+      },
+    },
+    return: null,
+  };
+
+  actionGroup.appendChild(moreBtn);
+  toolbarEl.appendChild(actionGroup);
+  paneEl.appendChild(toolbarEl);
+  paneEl.appendChild(chatDiv);
+
+  const createdById = new Map();
+  const rafQueue = [];
+  const sandbox = {
+    console,
+    Map,
+    Set,
+    Array,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Object,
+    JSON,
+    Promise,
+    Date,
+    RegExp,
+    AbortController,
+    MutationObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    location: { pathname: '/' },
+    window: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    innerWidth: 1280,
+    innerHeight: 800,
+    requestAnimationFrame: (cb) => { rafQueue.push(cb); return rafQueue.length; },
+    cancelAnimationFrame: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+    document: {
+      head: makeEl('HEAD'),
+      body: makeEl('BODY'),
+      getElementById: (id) => (id === 'root' ? rootEl : (createdById.get(id) ?? null)),
+      createElement: (tag) => {
+        const el = makeEl(tag.toUpperCase());
+        return new Proxy(el, {
+          set(target, prop, value) {
+            target[prop] = value;
+            if (prop === 'id' && value) createdById.set(value, el);
+            return true;
+          },
+        });
+      },
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === 'button[data-testid="titlebar-more-actions"]' ? [moreBtn] : []),
+      addEventListener() {},
+    },
+  };
+  sandbox.window = sandbox;
+
+  const script = buildInjectionScript('test-tok-cloud');
+  vm.runInNewContext(script, sandbox, { filename: 'telemetry-cloud-backfill-test.js' });
+
+  try {
+    // Wait for async backfill + scheduled rAF sync
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      while (rafQueue.length > 0) {
+        const cb = rafQueue.shift();
+        cb();
+      }
+    }
+
+    assert.equal(pageRequested, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(pageRequests[0])), { startIndex: 0, endIndexExclusive: 3 });
+    assert.equal(tempDisposed, true);
+
+    const ctxBtn = toolbarEl.querySelector('[data-kind="context"]');
+    assert.ok(ctxBtn);
+    const m = ctxBtn.__agyMetrics;
+    assert.ok(m);
+    // Latest planner: 4000 + 200000 + 500 = 204500; / 1048576 ~= 20%
+    assert.equal(m.ctxUsed, 204500);
+    assert.equal(m.ctxMax, 1048576);
+    assert.equal(m.ctxPct, 20);
+    assert.equal(m.ctxEstimated, true);
+    // Full session totals across all 5 steps: 16500+4000=20500 uncached, 200000 cacheRead, 400+500=900 out
+    assert.equal(m.totalUncachedInput, 20500);
+    assert.equal(m.totalCacheRead, 200000);
+    assert.equal(m.totalOutput, 900);
+    // Step 0 userInput ~1900/3.8=500 -> instructionTokens = 16500 - 500 = 16000
+    assert.equal(m.instructionTokens, 16000);
+    assert.equal(m.chatTokens, 204500 - 16000);
+    assert.equal(m.turns, 2);
+    assert.ok(m.chatEstimate.userTokens > 0);
+    assert.ok(m.chatEstimate.modelTokens > 0);
+    assert.ok(m.chatEstimate.toolTokens > 0);
+    assert.equal(m.totalToolMs, 3000);
+    assert.equal(m.totalModelMs, 7000);
   } finally {
     sandbox.__agy_telemetry_dispose?.();
   }
